@@ -170,7 +170,7 @@ class JSONFileHandler:
             logger.info(f"JSON-Datei erstellt: {self.file_path}")
     
     def append_purchase(self, mint_address, purchase_data):
-        """Token-Purchase zum Dictionary hinzufügen"""
+        """Token-Purchase zum Dictionary hinzufügen (mit aggregierter Struktur je Mint)"""
         with self.lock:
             try:
                 # Datei rotieren wenn zu groß
@@ -191,33 +191,69 @@ class JSONFileHandler:
                     
                     # Mint-Entry erstellen falls nicht vorhanden
                     if mint_address not in data:
-                        data[mint_address] = []
+                        data[mint_address] = {
+                            'mint_address': mint_address,
+                            'unique_wallets_count': 0,
+                            'total_purchases': 0,
+                            'unique_wallets': [],
+                            'first_purchase_time': None,
+                            'last_purchase_time': None,
+                            'purchases': []
+                        }
+                    
+                    # Sanfte Migration: Falls ältere Struktur (Liste) existiert, in neues Format überführen
+                    if isinstance(data[mint_address], list):
+                        old_list = data[mint_address]
+                        purchases = old_list
+                        unique_wallets = sorted(list({p.get('wallet') for p in purchases if p.get('wallet')}))
+                        timestamps = [p.get('timestamp') for p in purchases if isinstance(p.get('timestamp'), (int, float))]
+                        data[mint_address] = {
+                            'mint_address': mint_address,
+                            'unique_wallets_count': len(unique_wallets),
+                            'total_purchases': len(purchases),
+                            'unique_wallets': unique_wallets,
+                            'first_purchase_time': min(timestamps) if timestamps else None,
+                            'last_purchase_time': max(timestamps) if timestamps else None,
+                            'purchases': purchases
+                        }
+                    
+                    token_entry = data[mint_address]
+                    purchases_list = token_entry.get('purchases', [])
                     
                     # Duplikat-Check: wallet + timestamp Kombination
                     wallet = purchase_data.get('wallet')
                     timestamp = purchase_data.get('timestamp')
-                    
-                    # Prüfen ob diese Kombination bereits existiert
                     is_duplicate = any(
                         p.get('wallet') == wallet and p.get('timestamp') == timestamp
-                        for p in data[mint_address]
+                        for p in purchases_list
                     )
                     
                     if not is_duplicate:
                         # Purchase hinzufügen
-                        data[mint_address].append(purchase_data)
+                        purchases_list.append(purchase_data)
+                        token_entry['purchases'] = purchases_list
+                        
+                        # Aggregate aktualisieren
+                        wallets_set = {p.get('wallet') for p in purchases_list if p.get('wallet')}
+                        token_entry['unique_wallets'] = sorted(list(wallets_set))
+                        token_entry['unique_wallets_count'] = len(wallets_set)
+                        token_entry['total_purchases'] = len(purchases_list)
+                        
+                        ts_values = [p.get('timestamp') for p in purchases_list if isinstance(p.get('timestamp'), (int, float))]
+                        token_entry['first_purchase_time'] = min(ts_values) if ts_values else None
+                        token_entry['last_purchase_time'] = max(ts_values) if ts_values else None
                         
                         # Zurück in Datei schreiben
                         f.seek(0)
                         f.truncate()
                         json.dump(data, f, indent=2, ensure_ascii=False)
                         
-                        logger.info(f"✅ Neuer Token-Kauf gespeichert: Mint={mint_address[:8]}..., Wallet={wallet[:8]}...")
+                        logger.info(f"✅ Neuer Token-Kauf gespeichert: Mint={mint_address[:8]}..., Wallet={wallet[:8] if wallet else 'unknown'}...")
                         return True
                     else:
-                        logger.debug(f"⏭️ Duplikat übersprungen: Mint={mint_address[:8]}..., Wallet={wallet[:8]}...")
+                        logger.debug(f"⏭️ Duplikat übersprungen: Mint={mint_address[:8]}..., Wallet={wallet[:8] if wallet else 'unknown'}...")
                         return False
-                
+            
             except Exception as e:
                 logger.error(f"Fehler beim Speichern: {str(e)}")
                 return False
@@ -539,8 +575,13 @@ def health_check():
     try:
         with open(JSON_FILE_PATH, 'r') as f:
             data = json.load(f)
+            # Daten können entweder neue Struktur (Objekte je Mint) oder alte Struktur (Liste je Mint) sein
             unique_tokens = len(data)
-            total_purchases = sum(len(purchases) for purchases in data.values())
+            def count_purchases(entry):
+                if isinstance(entry, list):
+                    return len(entry)
+                return len(entry.get('purchases', []))
+            total_purchases = sum(count_purchases(entry) for entry in data.values())
     except:
         unique_tokens = 0
         total_purchases = 0
@@ -561,28 +602,39 @@ def get_stats():
         with open(JSON_FILE_PATH, 'r') as f:
             data = json.load(f)
         
-        # Coins mit >= 2 unique Wallets
         coins_with_multiple_wallets = 0
         token_details = []
         
-        for mint, purchases in data.items():
-            unique_wallets = len(set(p['wallet'] for p in purchases))
+        for mint, entry in data.items():
+            # Migration on-the-fly, falls noch Liste
+            if isinstance(entry, list):
+                purchases = entry
+                wallets = list({p['wallet'] for p in purchases if 'wallet' in p})
+                first_ts = min((p.get('timestamp') for p in purchases if isinstance(p.get('timestamp'), (int, float))), default=None)
+                last_ts = max((p.get('timestamp') for p in purchases if isinstance(p.get('timestamp'), (int, float))), default=None)
+                unique_wallets = len(wallets)
+                total_pur = len(purchases)
+            else:
+                purchases = entry.get('purchases', [])
+                wallets = entry.get('unique_wallets', list({p['wallet'] for p in purchases if 'wallet' in p}))
+                first_ts = entry.get('first_purchase_time')
+                last_ts = entry.get('last_purchase_time')
+                unique_wallets = entry.get('unique_wallets_count', len(set(wallets)))
+                total_pur = entry.get('total_purchases', len(purchases))
             
             if unique_wallets >= 2:
                 coins_with_multiple_wallets += 1
             
-            # Details für jeden Token
             token_info = {
                 'mint': mint,
                 'unique_wallets': unique_wallets,
-                'total_purchases': len(purchases),
-                'wallets': list(set(p['wallet'] for p in purchases)),
-                'first_purchase': min(p['timestamp'] for p in purchases) if purchases else None,
-                'last_purchase': max(p['timestamp'] for p in purchases) if purchases else None,
+                'total_purchases': total_pur,
+                'wallets': wallets,
+                'first_purchase': first_ts,
+                'last_purchase': last_ts,
             }
             token_details.append(token_info)
         
-        # Sortiere nach Anzahl unique Wallets
         token_details.sort(key=lambda x: x['unique_wallets'], reverse=True)
         
         # Wallet-Statistiken
@@ -591,8 +643,9 @@ def get_stats():
             wallet_purchases = 0
             wallet_tokens = []
             
-            for mint, purchases in data.items():
-                wallet_specific = [p for p in purchases if p['wallet'] == wallet]
+            for mint, entry in data.items():
+                purchases = entry if isinstance(entry, list) else entry.get('purchases', [])
+                wallet_specific = [p for p in purchases if p.get('wallet') == wallet]
                 if wallet_specific:
                     wallet_purchases += len(wallet_specific)
                     wallet_tokens.append(mint)
@@ -604,9 +657,9 @@ def get_stats():
         
         stats = {
             'total_unique_tokens': len(data),
-            'total_purchases': sum(len(purchases) for purchases in data.values()),
+            'total_purchases': sum((len(v) if isinstance(v, list) else v.get('total_purchases', len(v.get('purchases', [])))) for v in data.values()),
             'coins_with_multiple_wallets': coins_with_multiple_wallets,
-            'top_tokens': token_details[:10],  # Top 10 Tokens
+            'top_tokens': token_details[:10],
             'wallet_stats': wallet_stats,
             'file_size_mb': round(os.path.getsize(JSON_FILE_PATH) / (1024*1024), 2),
             'last_update': datetime.utcnow().isoformat()
@@ -627,17 +680,18 @@ def get_token_details(mint):
         if mint not in data:
             return jsonify({'error': 'Token nicht gefunden'}), 404
         
-        purchases = data[mint]
+        entry = data[mint]
+        purchases = entry if isinstance(entry, list) else entry.get('purchases', [])
         unique_wallets = list(set(p['wallet'] for p in purchases))
         
         details = {
             'mint': mint,
-            'total_purchases': len(purchases),
-            'unique_wallets': len(unique_wallets),
-            'wallets': unique_wallets,
-            'purchases': sorted(purchases, key=lambda x: x['timestamp'], reverse=True),
-            'first_purchase': min(p['timestamp'] for p in purchases) if purchases else None,
-            'last_purchase': max(p['timestamp'] for p in purchases) if purchases else None,
+            'total_purchases': (len(entry) if isinstance(entry, list) else entry.get('total_purchases', len(purchases))),
+            'unique_wallets': (len(unique_wallets) if isinstance(entry, list) else entry.get('unique_wallets_count', len(unique_wallets))),
+            'wallets': (unique_wallets if isinstance(entry, list) else entry.get('unique_wallets', unique_wallets)),
+            'purchases': sorted(purchases, key=lambda x: x.get('timestamp', 0), reverse=True),
+            'first_purchase': (min((p.get('timestamp') for p in purchases if isinstance(p.get('timestamp'), (int, float))), default=None) if isinstance(entry, list) else entry.get('first_purchase_time')),
+            'last_purchase': (max((p.get('timestamp') for p in purchases if isinstance(p.get('timestamp'), (int, float))), default=None) if isinstance(entry, list) else entry.get('last_purchase_time')),
         }
         
         return jsonify(details)
@@ -652,8 +706,17 @@ def index():
         with open(JSON_FILE_PATH, 'r') as f:
             data = json.load(f)
             unique_tokens = len(data)
-            total_purchases = sum(len(purchases) for purchases in data.values())
-            coins_multiple = sum(1 for m, p in data.items() if len(set(purchase['wallet'] for purchase in p)) >= 2)
+            def count_purchases(entry):
+                if isinstance(entry, list):
+                    return len(entry)
+                return entry.get('total_purchases', len(entry.get('purchases', [])))
+            total_purchases = sum(count_purchases(entry) for entry in data.values())
+            def calc_unique_wallets(entry):
+                if isinstance(entry, list):
+                    return len({p.get('wallet') for p in entry if p.get('wallet')})
+                purchases = entry.get('purchases', [])
+                return entry.get('unique_wallets_count', len({p.get('wallet') for p in purchases if p.get('wallet')}))
+            coins_multiple = sum(1 for entry in data.values() if calc_unique_wallets(entry) >= 2)
     except:
         unique_tokens = 0
         total_purchases = 0
